@@ -3406,6 +3406,265 @@ mod tests {
 		}
 	}
 
+	/// How the key iteration tests step the iterator.
+	#[derive(Clone, Copy, Debug)]
+	enum KeyStep {
+		/// `next_key` / `prev_key` only.
+		KeysOnly,
+		/// Alternate key-value and key-only steps.
+		Alternate,
+	}
+
+	/// One step in the given mode; checks the value against `state` when one was read.
+	fn key_step(
+		iter: &mut crate::btree::BTreeIterator,
+		step: KeyStep,
+		n: usize,
+		forward: bool,
+		state: &BTreeMap<Vec<u8>, Vec<u8>>,
+	) -> Option<Vec<u8>> {
+		let key_only = match step {
+			KeyStep::KeysOnly => true,
+			KeyStep::Alternate => n % 2 == 1,
+		};
+		if key_only {
+			if forward {
+				iter.next_key().unwrap()
+			} else {
+				iter.prev_key().unwrap()
+			}
+		} else {
+			let kv = if forward { iter.next().unwrap() } else { iter.prev().unwrap() };
+			if let Some((k, v)) = kv.as_ref() {
+				assert_eq!(state.get(k), Some(v));
+			}
+			kv.map(|(k, _)| k)
+		}
+	}
+
+	#[test]
+	fn test_btree_iter_keys() {
+		let col_nb = 0;
+		let mut data_start = Vec::new();
+		for i in 0u8..100 {
+			let mut key = b"key0".to_vec();
+			key[3] = i;
+			let mut value = b"val0".to_vec();
+			value[3] = i;
+			data_start.push((col_nb, key, Some(value)));
+		}
+		let mut data_change = Vec::new();
+		for i in 0u8..100 {
+			let mut key = b"key0".to_vec();
+			if i % 2 == 0 {
+				key[2] = i;
+				let mut value = b"val0".to_vec();
+				value[2] = i;
+				data_change.push((col_nb, key, Some(value)));
+			} else if i % 3 == 0 {
+				key[3] = i;
+				data_change.push((col_nb, key, None));
+			} else {
+				key[3] = i;
+				let mut value = b"val0".to_vec();
+				value[2] = i;
+				data_change.push((col_nb, key, Some(value)));
+			}
+		}
+		let start_state: BTreeMap<Vec<u8>, Vec<u8>> =
+			data_start.iter().cloned().map(|(_c, k, v)| (k, v.unwrap())).collect();
+		let mut end_state = start_state.clone();
+		for (_c, k, v) in data_change.iter() {
+			if let Some(v) = v {
+				end_state.insert(k.clone(), v.clone());
+			} else {
+				end_state.remove(k);
+			}
+		}
+		for stage in [
+			EnableCommitPipelineStages::CommitOverlay,
+			EnableCommitPipelineStages::LogOverlay,
+			EnableCommitPipelineStages::DbFile,
+			EnableCommitPipelineStages::Standard,
+		] {
+			for step in [KeyStep::KeysOnly, KeyStep::Alternate] {
+				for i in 0..10 {
+					test_btree_iter_keys_inner(
+						stage,
+						step,
+						&data_start,
+						&data_change,
+						&start_state,
+						&end_state,
+						i * 5,
+					);
+				}
+			}
+		}
+	}
+
+	fn test_btree_iter_keys_inner(
+		db_test: EnableCommitPipelineStages,
+		step: KeyStep,
+		data_start: &[(u8, Vec<u8>, Option<Value>)],
+		data_change: &[(u8, Vec<u8>, Option<Value>)],
+		start_state: &BTreeMap<Vec<u8>, Vec<u8>>,
+		end_state: &BTreeMap<Vec<u8>, Vec<u8>>,
+		commit_at: usize,
+	) {
+		let tmp = tempdir().unwrap();
+		let mut options = db_test.options(tmp.path(), 5);
+		let col_nb = 0;
+		options.columns[col_nb as usize].btree_index = true;
+		let db = Db::open_inner(&options, OpeningMode::Create).unwrap();
+
+		db.commit(data_start.iter().cloned()).unwrap();
+		db_test.run_stages(&db);
+
+		let mut iter = db.iter(col_nb).unwrap();
+		let mut iter_state = start_state.keys();
+		let mut last_key = Value::new();
+		for n in 0..commit_at {
+			let next = key_step(&mut iter, step, n, true, start_state);
+			if let Some(k) = next.as_ref() {
+				last_key = k.clone();
+			}
+			assert_eq!(iter_state.next(), next.as_ref());
+		}
+
+		db.commit(data_change.iter().cloned()).unwrap();
+		db_test.run_stages(&db);
+
+		let mut iter_state = end_state.range(last_key.clone()..).map(|(k, _)| k);
+		for n in commit_at..100 {
+			let mut state_next = iter_state.next();
+			if state_next == Some(&last_key) {
+				state_next = iter_state.next();
+			}
+			assert_eq!(state_next, key_step(&mut iter, step, n, true, end_state).as_ref());
+		}
+
+		let mut iter_state_rev = end_state.keys().rev();
+		let mut iter = db.iter(col_nb).unwrap();
+		iter.seek_to_last().unwrap();
+		for n in 0..100 {
+			assert_eq!(
+				iter_state_rev.next(),
+				key_step(&mut iter, step, n, false, end_state).as_ref()
+			);
+		}
+
+		// Seek into the middle, then step forward.
+		let mid = end_state.keys().nth(end_state.len() / 2).unwrap().clone();
+		let mut iter = db.iter(col_nb).unwrap();
+		iter.seek(&mid).unwrap();
+		let mut iter_state = end_state.range(mid..).map(|(k, _)| k);
+		for n in 0..20 {
+			assert_eq!(iter_state.next(), key_step(&mut iter, step, n, true, end_state).as_ref());
+		}
+	}
+
+	/// Key-only steps over compressed values and values spanning several table entries.
+	#[test]
+	fn test_btree_iter_keys_compressed_and_multipart_values() {
+		for stage in [
+			EnableCommitPipelineStages::CommitOverlay,
+			EnableCommitPipelineStages::LogOverlay,
+			EnableCommitPipelineStages::DbFile,
+			EnableCommitPipelineStages::Standard,
+		] {
+			let tmp = tempdir().unwrap();
+			let mut options = stage.options(tmp.path(), 1);
+			options.columns[0].btree_index = true;
+			options.columns[0].compression = crate::compress::CompressionType::Lz4;
+			options.compression_threshold.insert(0, 64);
+			let db = Db::open_inner(&options, OpeningMode::Create).unwrap();
+
+			let mut state = BTreeMap::new();
+			for i in 0u32..60 {
+				let key = i.to_be_bytes().to_vec();
+				let value = match i % 3 {
+					0 => vec![i as u8; 16],
+					1 => vec![i as u8; 2_000],
+					_ => (0..(crate::table::MAX_ENTRY_SIZE * 2 + 7))
+						.map(|j| (j as u32).wrapping_mul(2_654_435_761).wrapping_add(i) as u8)
+						.collect(),
+				};
+				state.insert(key, value);
+			}
+			db.commit(state.iter().map(|(k, v)| (0, k.clone(), Some(v.clone())))).unwrap();
+			stage.run_stages(&db);
+
+			for step in [KeyStep::KeysOnly, KeyStep::Alternate] {
+				let mut iter = db.iter(0).unwrap();
+				let mut expected = state.keys();
+				for n in 0..state.len() + 1 {
+					assert_eq!(
+						expected.next(),
+						key_step(&mut iter, step, n, true, &state).as_ref()
+					);
+				}
+				let mut iter = db.iter(0).unwrap();
+				iter.seek_to_last().unwrap();
+				let mut expected = state.keys().rev();
+				for n in 0..state.len() + 1 {
+					assert_eq!(
+						expected.next(),
+						key_step(&mut iter, step, n, false, &state).as_ref()
+					);
+				}
+			}
+		}
+	}
+
+	/// A backend entry left pending by a key-only step stays correct across a commit that deletes
+	/// it and reuses its value slot, and across enactment alone.
+	#[test]
+	fn test_btree_iter_keys_pending_entry_across_commit() {
+		for reuse_slot in [true, false] {
+			let tmp = tempdir().unwrap();
+			let stage = EnableCommitPipelineStages::DbFile;
+			let mut options = stage.options(tmp.path(), 1);
+			options.columns[0].btree_index = true;
+			let db = Db::open_inner(&options, OpeningMode::Create).unwrap();
+			let value = |i: u8| vec![i; 64];
+
+			// Even keys in the value tables, odd keys left in the commit overlay.
+			let mut state = BTreeMap::new();
+			let backend: Vec<_> = (1u8..=20).map(|i| (vec![i * 2], value(i * 2))).collect();
+			db.commit(backend.iter().map(|(k, v)| (0, k.clone(), Some(v.clone())))).unwrap();
+			stage.run_stages(&db);
+			state.extend(backend);
+			let overlay: Vec<_> = (0u8..20).map(|i| (vec![i * 2 + 1], value(i * 2 + 1))).collect();
+			db.commit(overlay.iter().map(|(k, v)| (0, k.clone(), Some(v.clone())))).unwrap();
+			state.extend(overlay);
+
+			// Key 1 comes from the overlay, so the backend entry for key 2 is left pending.
+			let mut iter = db.iter(0).unwrap();
+			assert_eq!(iter.next_key().unwrap(), Some(vec![1]));
+
+			if reuse_slot {
+				db.commit(vec![(0, vec![2], None)]).unwrap();
+				stage.run_stages(&db);
+				state.remove(&vec![2]);
+				db.commit(vec![(0, vec![100], Some(vec![0xee; 64]))]).unwrap();
+				stage.run_stages(&db);
+				state.insert(vec![100], vec![0xee; 64]);
+			} else {
+				stage.run_stages(&db);
+			}
+
+			let mut expected = state.range(vec![2]..);
+			loop {
+				let next = iter.next().unwrap();
+				assert_eq!(next.as_ref().map(|(k, v)| (k, v)), expected.next());
+				if next.is_none() {
+					break
+				}
+			}
+		}
+	}
+
 	#[cfg(feature = "instrumentation")]
 	#[test]
 	fn test_recover_from_log_on_error() {
