@@ -42,10 +42,27 @@ pub struct BTreeIterator<'a> {
 }
 
 type IterResult = Result<Option<(Vec<u8>, Vec<u8>)>>;
+type KeyIterResult = Result<Option<Vec<u8>>>;
+/// A key, with its value unless the step is key-only.
+type StepResult = Result<Option<(Vec<u8>, Option<Vec<u8>>)>>;
+
+/// Whether an iteration step reads the value.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum IterRead {
+	KeyValue,
+	KeyOnly,
+}
+
+/// A backend entry's value, or only its address when a key-only step has not read it.
+#[derive(Debug)]
+enum BackendValue {
+	Value(Vec<u8>),
+	Address(Address),
+}
 
 #[derive(Debug)]
 struct PendingBackend {
-	next_item: Option<(Vec<u8>, Vec<u8>)>,
+	next_item: Option<(Vec<u8>, BackendValue)>,
 	direction: IterDirection,
 }
 
@@ -111,14 +128,30 @@ impl<'a> BTreeIterator<'a> {
 
 	#[allow(clippy::should_implement_trait)]
 	pub fn next(&mut self) -> IterResult {
-		self.iter_inner(IterDirection::Forward)
+		self.iter_key_value(IterDirection::Forward)
 	}
 
 	pub fn prev(&mut self) -> IterResult {
-		self.iter_inner(IterDirection::Backward)
+		self.iter_key_value(IterDirection::Backward)
 	}
 
-	fn iter_inner(&mut self, direction: IterDirection) -> IterResult {
+	/// Like [`Self::next`], but returns only the key and does not read the value.
+	pub fn next_key(&mut self) -> KeyIterResult {
+		Ok(self.iter_inner(IterDirection::Forward, IterRead::KeyOnly)?.map(|(k, _)| k))
+	}
+
+	/// Like [`Self::prev`], but returns only the key and does not read the value.
+	pub fn prev_key(&mut self) -> KeyIterResult {
+		Ok(self.iter_inner(IterDirection::Backward, IterRead::KeyOnly)?.map(|(k, _)| k))
+	}
+
+	fn iter_key_value(&mut self, direction: IterDirection) -> IterResult {
+		Ok(self
+			.iter_inner(direction, IterRead::KeyValue)?
+			.map(|(k, v)| (k, v.expect("a key-value step always returns a value; qed"))))
+	}
+
+	fn iter_inner(&mut self, direction: IterDirection, read: IterRead) -> StepResult {
 		let col = self.col;
 
 		loop {
@@ -144,28 +177,41 @@ impl<'a> BTreeIterator<'a> {
 				pending
 			} else {
 				self.next_backend(record_id, self.table, &*log, direction)?
+					.map(|(key, address)| (key, BackendValue::Address(address)))
+			};
+			// A key-value step reads the value before the merge: a missing value ends the backend.
+			let next_backend = match (read, next_backend) {
+				(IterRead::KeyValue, Some((key, BackendValue::Address(address)))) =>
+					self.read_value(address, &*log)?.map(|value| (key, BackendValue::Value(value))),
+				(_, entry) => entry,
+			};
+			let overlay_value = |v: &[u8]| (read == IterRead::KeyValue).then(|| v.to_vec());
+			let backend_value = |v: BackendValue| match v {
+				BackendValue::Value(value) if read == IterRead::KeyValue => Some(value),
+				_ => None,
 			};
 			let result = match (next_commit_overlay, next_backend) {
-				(Some((commit_key, commit_value)), Some((backend_key, backend_value))) => {
+				(Some((commit_key, commit_value)), Some((backend_key, backend_entry))) => {
 					match (direction, commit_key.as_ref().cmp(&backend_key)) {
 						(IterDirection::Backward, std::cmp::Ordering::Greater) |
 						(IterDirection::Forward, std::cmp::Ordering::Less) => {
 							self.pending_backend = Some(PendingBackend {
-								next_item: Some((backend_key, backend_value)),
+								next_item: Some((backend_key, backend_entry)),
 								direction,
 							});
 							if let Some(value) = commit_value {
-								Some((commit_key.as_ref().to_vec(), value.as_ref().to_vec()))
+								Some((commit_key.as_ref().to_vec(), overlay_value(value.as_ref())))
 							} else {
 								self.last_key = LastKey::At(commit_key.as_ref().to_vec());
 								continue
 							}
 						},
 						(IterDirection::Backward, std::cmp::Ordering::Less) |
-						(IterDirection::Forward, std::cmp::Ordering::Greater) => Some((backend_key, backend_value)),
+						(IterDirection::Forward, std::cmp::Ordering::Greater) =>
+							Some((backend_key, backend_value(backend_entry))),
 						(_, std::cmp::Ordering::Equal) =>
 							if let Some(value) = commit_value {
-								Some((backend_key, value.as_ref().to_vec()))
+								Some((backend_key, overlay_value(value.as_ref())))
 							} else {
 								self.last_key = LastKey::At(commit_key.as_ref().to_vec());
 								continue
@@ -174,14 +220,15 @@ impl<'a> BTreeIterator<'a> {
 				},
 				(Some((commit_key, Some(commit_value))), None) => {
 					self.pending_backend = Some(PendingBackend { next_item: None, direction });
-					Some((commit_key.as_ref().to_vec(), commit_value.as_ref().to_vec()))
+					Some((commit_key.as_ref().to_vec(), overlay_value(commit_value.as_ref())))
 				},
 				(Some((k, None)), None) => {
 					self.pending_backend = Some(PendingBackend { next_item: None, direction });
 					self.last_key = LastKey::At(k.as_ref().to_vec());
 					continue
 				},
-				(None, Some((backend_key, backend_value))) => Some((backend_key, backend_value)),
+				(None, Some((backend_key, backend_entry))) =>
+					Some((backend_key, backend_value(backend_entry))),
 				(None, None) => {
 					self.pending_backend = Some(PendingBackend { next_item: None, direction });
 					None
@@ -208,7 +255,7 @@ impl<'a> BTreeIterator<'a> {
 		col: &BTreeTable,
 		log: &impl LogQuery,
 		direction: IterDirection,
-	) -> Result<Option<(Vec<u8>, Value)>> {
+	) -> Result<Option<(Vec<u8>, Address)>> {
 		let BtreeIterBackend(tree, iter) = &mut self.iter;
 		if record_id != tree.record_id {
 			let new_tree = col.with_locked(|btree| BTree::open(btree, log, record_id))?;
@@ -231,6 +278,11 @@ impl<'a> BTreeIterator<'a> {
 		}
 
 		iter.next(tree, col, log, direction)
+	}
+
+	fn read_value(&self, address: Address, log: &impl LogQuery) -> Result<Option<Vec<u8>>> {
+		let key_query = TableKeyQuery::Fetch(None);
+		Ok(self.table.get_at_value_index(key_query, address, log)?.map(|r| r.1))
 	}
 
 	fn seek_backend(
@@ -304,7 +356,7 @@ impl BTreeIterState {
 		col: &BTreeTable,
 		log: &impl LogQuery,
 		direction: IterDirection,
-	) -> Result<Option<(Vec<u8>, Value)>> {
+	) -> Result<Option<(Vec<u8>, Address)>> {
 		if self.state.is_empty() {
 			let root = col.with_locked(|tables| {
 				BTree::fetch_root(btree.root_index.unwrap_or(NULL_ADDRESS), tables, log)
@@ -362,9 +414,7 @@ impl BTreeIterState {
 						if let Some(address) = state.1.separator_address(at) {
 							state.0 = LastIndex::At(at);
 							let key = state.1.separator_key(at).unwrap();
-							let key_query = TableKeyQuery::Fetch(None);
-							let r = col.get_at_value_index(key_query, address, log)?;
-							return Ok(r.map(|r| (key, r.1)))
+							return Ok(Some((key, address)))
 						} else if self.exit(direction) {
 							break
 						},
